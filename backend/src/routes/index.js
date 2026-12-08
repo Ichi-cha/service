@@ -9,6 +9,7 @@ const router = Router();
 router.use('/auth', authRoutes);
 router.use('/categories', catalogRoutes);
 router.use('/technicians', technicianRoutes);
+router.use('/technician', technicianRoutes);
 router.use('/orders', orderRoutes);
 router.use('/admin', adminRoutes);
 router.get('/health', (_req, res) => res.json({ status: 'ok' }));

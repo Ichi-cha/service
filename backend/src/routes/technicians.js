@@ -189,6 +189,202 @@ router.put('/me/services', requireAuth, allowRoles('teknisi'), asyncRoute(async 
   res.json({ message: 'Kategori layanan diperbarui.' });
 }));
 
+// PUT /api/technician/account
+router.put('/account', requireAuth, allowRoles('teknisi'), asyncRoute(async (req, res) => {
+  const {
+    nama,
+    no_kontak,
+    alamat_service,
+    lat,
+    lng,
+    is_available,
+    category_ids,
+  } = req.body || {};
+
+  const cleanName = typeof nama === 'string' ? nama.trim() : '';
+  const cleanPhone = typeof no_kontak === 'string' ? no_kontak.trim() : '';
+  const cleanAddress = typeof alamat_service === 'string' ? alamat_service.trim() : '';
+  const hasLat = lat !== undefined && lat !== null && lat !== '';
+  const hasLng = lng !== undefined && lng !== null && lng !== '';
+  const validCoords = hasLat && hasLng && coord(lat, -90, 90) && coord(lng, -180, 180);
+  const availableFlag = is_available === undefined ? 1 : is_available ? 1 : 0;
+
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+
+    if (cleanName || cleanPhone) {
+      const userUpdates = [];
+      const userParams = [];
+      if (cleanName) {
+        userUpdates.push('nama = ?');
+        userParams.push(cleanName);
+      }
+      if (cleanPhone) {
+        userUpdates.push('no_telepon = ?');
+        userParams.push(cleanPhone);
+      }
+      userParams.push(req.user.id);
+      await connection.execute(
+        `UPDATE users SET ${userUpdates.join(', ')} WHERE id = ?`,
+        userParams,
+      );
+    }
+
+    const [existingProfile] = await connection.execute(
+      'SELECT id FROM technician_profiles WHERE user_id = ? LIMIT 1',
+      [req.user.id],
+    );
+
+    let technicianProfileId = existingProfile[0]?.id;
+
+    if (technicianProfileId) {
+      const updates = [
+        'alamat_service = ?',
+        'no_kontak = ?',
+        'is_available = ?',
+      ];
+      const params = [cleanAddress || null, cleanPhone || null, availableFlag];
+
+      if (validCoords) {
+        updates.push(`lokasi = ${pointExpression}`);
+        params.push(pointWkt(lng, lat));
+      }
+
+      params.push(technicianProfileId);
+      await connection.execute(
+        `UPDATE technician_profiles SET ${updates.join(', ')} WHERE id = ?`,
+        params,
+      );
+    } else {
+      const defaultLat = validCoords ? Number(lat) : -2.1316;
+      const defaultLng = validCoords ? Number(lng) : 106.1169;
+      const [inserted] = await connection.execute(
+        `INSERT INTO technician_profiles
+          (user_id, alamat_service, no_kontak, lokasi, is_available)
+         VALUES (?, ?, ?, ${pointExpression}, ?)`,
+        [
+          req.user.id,
+          cleanAddress || null,
+          cleanPhone || null,
+          pointWkt(defaultLng, defaultLat),
+          availableFlag,
+        ],
+      );
+      technicianProfileId = inserted.insertId;
+    }
+
+    if (Array.isArray(category_ids) && technicianProfileId) {
+      const ids = [
+        ...new Set(
+          category_ids
+            .map((id) => Number(id))
+            .filter((id) => Number.isInteger(id) && id > 0),
+        ),
+      ];
+
+      if (ids.length > 0) {
+        const [validCats] = await connection.query(
+          `SELECT id FROM service_categories WHERE id IN (${ids.map(() => '?').join(',')})`,
+          ids,
+        );
+        if (validCats.length !== ids.length) {
+          throw new HttpError(400, 'Ada kategori layanan yang tidak ditemukan.');
+        }
+      }
+
+      await connection.execute(
+        'DELETE FROM technician_services WHERE technician_id = ?',
+        [technicianProfileId],
+      );
+
+      for (const catId of ids) {
+        await connection.execute(
+          'INSERT INTO technician_services (technician_id, category_id) VALUES (?, ?)',
+          [technicianProfileId, catId],
+        );
+      }
+    }
+
+    await connection.commit();
+
+    const [updatedRows] = await connection.execute(
+      `SELECT tp.id, tp.user_id, u.nama, u.no_telepon, u.created_at AS user_created_at,
+              tp.alamat_service, tp.no_kontak, tp.is_available, tp.tanggal_bergabung,
+              ST_Longitude(tp.lokasi) AS lng, ST_Latitude(tp.lokasi) AS lat
+         FROM technician_profiles tp
+         JOIN users u ON u.id = tp.user_id
+        WHERE tp.user_id = ?
+        LIMIT 1`,
+      [req.user.id],
+    );
+
+    res.json({
+      message: 'Pengaturan akun teknisi berhasil diperbarui.',
+      profile: updatedRows[0] || null,
+      category_ids: Array.isArray(category_ids) ? category_ids : undefined,
+    });
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}));
+
+// GET /api/technician/requests
+router.get('/requests', requireAuth, allowRoles('teknisi'), asyncRoute(async (req, res) => {
+  const [rows] = await pool.execute(
+    `SELECT id, technician_id, request_type, requested_changes, effective_date,
+            reason, status, admin_note, created_at, updated_at
+       FROM technician_admin_requests
+      WHERE technician_id = ?
+      ORDER BY created_at DESC, id DESC`,
+    [req.user.id],
+  );
+  res.json({ requests: rows });
+}));
+
+// POST /api/technician/requests
+router.post('/requests', requireAuth, allowRoles('teknisi'), asyncRoute(async (req, res) => {
+  const { request_type, requested_changes, effective_date, reason } = req.body || {};
+  const validType = request_type === 'pengunduran_diri' ? 'pengunduran_diri' : 'perubahan_data';
+  const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+
+  if (!cleanReason) {
+    throw new HttpError(400, 'Alasan pengajuan wajib diisi.');
+  }
+
+  const [result] = await pool.execute(
+    `INSERT INTO technician_admin_requests
+      (technician_id, request_type, requested_changes, effective_date, reason, status)
+     VALUES (?, ?, ?, ?, ?, 'menunggu')`,
+    [
+      req.user.id,
+      validType,
+      typeof requested_changes === 'string' && requested_changes.trim()
+        ? requested_changes.trim()
+        : null,
+      effective_date || null,
+      cleanReason,
+    ],
+  );
+
+  const [created] = await pool.execute(
+    `SELECT id, technician_id, request_type, requested_changes, effective_date,
+            reason, status, admin_note, created_at, updated_at
+       FROM technician_admin_requests
+      WHERE id = ?
+      LIMIT 1`,
+    [result.insertId],
+  );
+
+  res.status(201).json({
+    message: 'Pengajuan berhasil dikirim ke admin.',
+    request: created[0] || null,
+  });
+}));
+
 router.get('/:id', asyncRoute(async (req, res) => {
   const [rows] = await pool.execute(
     `SELECT tp.id, u.nama, tp.alamat_service, tp.no_kontak,
